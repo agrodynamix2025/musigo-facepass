@@ -1,0 +1,5 @@
+name: facepass-hw
+icon: 🚪
+description: FacePass - LED-uri, bariera servo, display ST7789 si cititor RFID-RC522 pe MCU, API REST pe portul 7000
+bricks:
+  - arduino:web_ui

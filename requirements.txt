@@ -1,0 +1,13 @@
+# FacePass — dependențe Python (venv: ~/facepass/venv, creat cu --system-site-packages)
+# Din sistem (apt), NU le instala cu pip: python3-numpy (1.26), python3-opencv (4.6), python3-cryptography
+# Wrapper OpenNI2 PATCH-UIT (OniDeviceInfo + serialNumber): NU rula `pip install --upgrade openni`!
+openni==2.3.0
+fastapi>=0.110
+uvicorn[standard]>=0.29
+sqlalchemy>=2.0
+pydantic>=2.6
+pydantic-settings>=2.2
+python-multipart>=0.0.9
+websockets>=12
+httpx>=0.27
+rapidfuzz>=3.6

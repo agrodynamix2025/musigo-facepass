@@ -1,0 +1,195 @@
+rules_version = '2';
+
+// FacePass prototype — Firestore security rules.
+// Paste into Firebase Console → Firestore Database → Rules → Publish.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isOwner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    function nullOrTimestamp(v) {
+      return v == null || v is timestamp;
+    }
+
+    function participantPath(uid) {
+      return /databases/$(database)/documents/participants/$(uid);
+    }
+
+    function txPath(uid, txId) {
+      return /databases/$(database)/documents/participants/$(uid)/transactions/$(txId);
+    }
+
+    // ---------- participants/{uid} ----------
+
+    // Only these fields may exist. face_embedding is deliberately NOT allowed here (see face_templates).
+    function participantKeys() {
+      return ['name', 'email', 'ticket_code', 'ticket_status', 'nfc_uid', 'bracelet_status', 'balance',
+              'face_consent', 'face_status', 'inside',
+              'consent_text_version', 'consent_given_at', 'consent_withdrawn_at',
+              'last_tx_id', 'created_at', 'updated_at'];
+    }
+
+    function validShape(d) {
+      return d.keys().hasOnly(participantKeys())
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 120
+        && d.email is string
+        && d.ticket_code is string && d.ticket_code.matches('^FP-[0-9]{6}$')
+        && d.ticket_status in ['VALID', 'REVOKED']
+        && (d.nfc_uid == null || (d.nfc_uid is string && d.nfc_uid.matches('^NFC-[0-9]{5}$')))
+        && d.bracelet_status in ['NONE', 'ACTIVE', 'BLOCKED']
+        && d.balance is number && d.balance >= 0 && d.balance <= 100000
+        && d.face_consent is bool
+        && d.face_status in ['NOT_ENROLLED', 'PENDING', 'CONFIRMED']
+        && (d.face_consent == true || d.face_status == 'NOT_ENROLLED')
+        && d.inside is bool
+        // consent record (older documents may not have these fields yet → .get with default)
+        && (d.get('consent_text_version', null) == null
+            || (d.get('consent_text_version', null) is string && d.get('consent_text_version', null).size() <= 16))
+        && nullOrTimestamp(d.get('consent_given_at', null))
+        && nullOrTimestamp(d.get('consent_withdrawn_at', null))
+        && (d.get('last_tx_id', null) == null || (d.get('last_tx_id', null) is string && d.get('last_tx_id', null).size() <= 64));
+    }
+
+    // Giving consent must record the text version + server time; withdrawing must record the server time.
+    // The consent fields cannot be edited without an actual consent change.
+    function consentRecorded(before, after) {
+      let given = after.face_consent == true && before.face_consent != true;
+      let withdrawn = after.face_consent != true && before.face_consent == true;
+      let touched = after.diff(before).affectedKeys().hasAny(['consent_text_version', 'consent_given_at', 'consent_withdrawn_at']);
+      return (given || withdrawn || !touched)
+        && (!given || (after.get('consent_text_version', null) is string
+                       && after.get('consent_given_at', null) == request.time
+                       && after.get('consent_withdrawn_at', null) == null))
+        && (!withdrawn || after.get('consent_withdrawn_at', null) == request.time);
+    }
+
+    // Ledger: the balance may change only together with a NEW, CONFIRMED transaction written in the same
+    // atomic operation, whose amount explains the change exactly and whose balance_after is the new balance.
+    function ledgerBacked(uid, before, after) {
+      return after.balance == before.balance
+        || (after.get('last_tx_id', null) is string
+            && after.last_tx_id != before.get('last_tx_id', null)
+            && !exists(txPath(uid, after.last_tx_id))
+            && existsAfter(txPath(uid, after.last_tx_id))
+            && balanceExplained(getAfter(txPath(uid, after.last_tx_id)).data, before.balance, after.balance));
+    }
+
+    function balanceExplained(tx, oldBalance, newBalance) {
+      return tx.status == 'CONFIRMED'
+        && tx.balance_after == newBalance
+        && ((tx.type == 'TOP_UP' && newBalance == oldBalance + tx.amount)
+            || (tx.type == 'PAYMENT' && newBalance == oldBalance - tx.amount));
+    }
+
+    match /participants/{uid} {
+      allow read: if isOwner(uid);
+
+      allow create: if isOwner(uid)
+        && validShape(request.resource.data)
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.ticket_status == 'VALID'
+        && request.resource.data.nfc_uid == null
+        && request.resource.data.bracelet_status == 'NONE'
+        && request.resource.data.balance == 150
+        && request.resource.data.face_consent == false
+        && request.resource.data.inside == false
+        && request.resource.data.get('consent_text_version', null) == null
+        && request.resource.data.get('consent_given_at', null) == null
+        && request.resource.data.get('consent_withdrawn_at', null) == null
+        && request.resource.data.get('last_tx_id', null) == null;
+
+      allow update: if isOwner(uid)
+        && validShape(request.resource.data)
+        // e-mail, ticket and creation date are fixed; revoking a ticket is an operator/backend action
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['email', 'ticket_code', 'ticket_status', 'created_at'])
+        // a blocked bracelet cannot be re-activated by the participant
+        && !(resource.data.bracelet_status == 'BLOCKED' && request.resource.data.bracelet_status != 'BLOCKED')
+        // a bracelet id, once linked, cannot be swapped by the participant
+        && (resource.data.nfc_uid == null || request.resource.data.nfc_uid == resource.data.nfc_uid)
+        && consentRecorded(resource.data, request.resource.data)
+        && ledgerBacked(uid, resource.data, request.resource.data);
+
+      allow delete: if false;
+
+      // ---------- Ledger: top-ups and payments (append-only) ----------
+      function validTx(t) {
+        return t.keys().hasOnly(['type', 'amount', 'merchant', 'method', 'station_id', 'status', 'reason', 'balance_after', 'created_at'])
+          && t.type in ['PAYMENT', 'TOP_UP']
+          && t.amount is int && t.amount > 0
+          && (t.type != 'TOP_UP' || (t.amount <= 1000 && t.method == 'card'))
+          && (t.type != 'PAYMENT' || (t.amount <= 10000 && t.method in ['face', 'qr', 'nfc']))
+          && t.merchant is string && t.merchant.size() > 0 && t.merchant.size() <= 80
+          && (t.get('station_id', null) == null || (t.station_id is string && t.station_id.size() <= 40))
+          && t.status in ['CONFIRMED', 'REJECTED']
+          && (t.status == 'CONFIRMED' || (t.type == 'PAYMENT' && t.reason in ['INSUFFICIENT_FUNDS', 'BRACELET_BLOCKED']))
+          && (t.status == 'REJECTED' || t.get('reason', null) == null)
+          && t.balance_after is number && t.balance_after >= 0
+          && t.created_at == request.time;
+      }
+
+      // CONFIRMED → the participant document must point to this entry and hold balance_after, in the same write.
+      // REJECTED  → the balance must stay exactly as it was.
+      function txConsistent(uid, txId, t) {
+        let before = get(participantPath(uid)).data;
+        let after = getAfter(participantPath(uid)).data;
+        return (t.status == 'CONFIRMED'
+                 && after.get('last_tx_id', null) == txId
+                 && after.balance == t.balance_after
+                 && !(t.method == 'nfc' && before.bracelet_status == 'BLOCKED'))
+            || (t.status == 'REJECTED'
+                 && after.balance == before.balance
+                 && t.balance_after == before.balance);
+      }
+
+      match /transactions/{txId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) && validTx(request.resource.data) && txConsistent(uid, txId, request.resource.data);
+        allow update, delete: if false;
+      }
+
+      // Entry / exit history: append-only.
+      match /entries/{entryId} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && request.resource.data.keys().hasOnly(['gate', 'direction', 'method', 'result', 'created_at'])
+          && request.resource.data.gate is string && request.resource.data.gate.size() > 0 && request.resource.data.gate.size() <= 80
+          && request.resource.data.direction in ['in', 'out']
+          && request.resource.data.method in ['face', 'qr', 'nfc']
+          && request.resource.data.result == 'GRANTED'
+          && request.resource.data.created_at == request.time;
+        allow update, delete: if false;
+      }
+    }
+
+    // ---------- face_templates/{uid}: assignable fields for the future face engine ----------
+    // The browser may only create an EMPTY template together with the consent, and delete it when the
+    // consent is withdrawn. It can never read a template or write a vector: `embedding_encrypted`
+    // (128 numbers, Fernet-encrypted) is filled only by the backend through the Admin SDK.
+    function templateKeys() {
+      return ['embedding_encrypted', 'embedding_dim', 'model', 'status', 'consent_text_version', 'created_at', 'updated_at'];
+    }
+
+    function emptyTemplate(d) {
+      return d.keys().hasOnly(templateKeys())
+        && d.embedding_encrypted == null
+        && d.embedding_dim == 128
+        && d.model is string && d.model.size() <= 80
+        && d.status == 'EMPTY'
+        && d.consent_text_version is string && d.consent_text_version.size() <= 16;
+    }
+
+    function consentAfterWrite(uid) {
+      return getAfter(participantPath(uid)).data.face_consent == true;
+    }
+
+    match /face_templates/{uid} {
+      allow read: if false;
+      allow create: if isOwner(uid) && emptyTemplate(request.resource.data) && consentAfterWrite(uid);
+      allow update: if isOwner(uid) && resource.data.embedding_encrypted == null
+        && emptyTemplate(request.resource.data) && consentAfterWrite(uid);
+      allow delete: if isOwner(uid);
+    }
+  }
+}

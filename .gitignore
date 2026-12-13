@@ -1,0 +1,27 @@
+# secrete — nu se pun niciodată pe GitHub
+.env
+.env.local
+*.local
+secrets/
+*firebase-adminsdk*.json
+# date personale și biometrice
+*.db
+*.db.bak*
+backups/
+data/
+# generate
+venv/
+__pycache__/
+node_modules/
+dist/
+dist-app/
+dist-site/
+.tanstack/
+.cache/
+*.log
+models/*.onnx
+models/*.part
+ecosystem/android/app/src/main/assets/public/
+ecosystem/android/**/build/
+ecosystem/android/.gradle/
+.DS_Store
