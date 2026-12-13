@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">FacePass</string>
+    <string name="title_activity_main">FacePass</string>
+    <string name="package_name">ro.facepass.festival</string>
+    <string name="custom_url_scheme">ro.facepass.festival</string>
+</resources>
